@@ -1,8 +1,7 @@
+from app.agents.state import PersonaGraphState
 from app.domain.models import AgentResponse
 from app.infrastructure.ai import AIProvider
 from app.infrastructure.mcp import registry as mcp_registry
-
-from app.agents.state import PersonaGraphState
 
 
 async def generate_response_node(state: PersonaGraphState, ai: AIProvider) -> dict[str, AgentResponse]:

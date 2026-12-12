@@ -1,5 +1,7 @@
 import asyncio
+
 from dotenv import load_dotenv
+
 from app.infrastructure.ai import AIProvider
 
 load_dotenv()

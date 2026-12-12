@@ -1,5 +1,5 @@
 import random
-from datetime import datetime, timezone
+from datetime import UTC, datetime
 
 from app.domain.behavior import BehaviorContext, BehaviorEngine
 from app.domain.models import Decision
@@ -20,7 +20,7 @@ def persona() -> dict:
 def mood() -> MoodState:
     return MoodState(
         values={"arousal": 0.0, "fear": 0.0, "affection": 0.0, "curiosity": 0.0},
-        updated_at=datetime.now(timezone.utc),
+        updated_at=datetime.now(UTC),
     )
 
 

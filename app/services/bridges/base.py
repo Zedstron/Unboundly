@@ -1,9 +1,10 @@
 from __future__ import annotations
 
-from typing import Any, Awaitable
 from abc import ABC, abstractmethod
-from collections.abc import Callable
-from app.services.bridges.models import SocialMessage, Operation
+from collections.abc import Awaitable, Callable
+from typing import Any
+
+from app.services.bridges.models import Operation, SocialMessage
 
 MessageHandler = Callable[ [SocialMessage], Any | Awaitable[Any] ]
 

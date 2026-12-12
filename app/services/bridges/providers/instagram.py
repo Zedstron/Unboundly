@@ -1,24 +1,23 @@
 from __future__ import annotations
 
+import asyncio
 import inspect
 import os
-import asyncio
 import random
 import threading
-from datetime import datetime, timezone
-from concurrent.futures import Future
 from collections.abc import Awaitable, Callable
+from concurrent.futures import Future
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import janus
 from instagrapi import Client
 
+from app.core.logger import get_logger
 from app.services.bridges.base import SocialBridge
 from app.services.bridges.future import AwaitableFuture
 from app.services.bridges.models import Operation, SocialMessage
-from app.core.logger import get_logger
-
 
 logger = get_logger("instabridge")
 
@@ -53,7 +52,7 @@ class InstagramBridge(SocialBridge):
         self._started = threading.Event()
         self._ready = threading.Event()
         self._stopped = threading.Event()
-        self._usernames = dict()
+        self._usernames = {}
 
         self._startup_error: BaseException | None = None
 
@@ -548,7 +547,7 @@ class InstagramBridge(SocialBridge):
         # realtime payload) or ``reply`` (extracted DirectMessage model).
         reply = message.get("replied_to_message") or message.get("reply") or {}
         if not isinstance(reply, dict):
-            reply = getattr(reply, "model_dump", lambda: {})()
+            reply = getattr(reply, "model_dump", dict)()
         quoted_text = reply.get("text")
         quoted_id = reply.get("item_id") or reply.get("id")
 
@@ -585,7 +584,7 @@ class InstagramBridge(SocialBridge):
             elif value > 1e11:
                 value /= 1_000
 
-            return datetime.fromtimestamp(value, tz=timezone.utc)
+            return datetime.fromtimestamp(value, tz=UTC)
 
         return None
 

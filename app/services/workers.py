@@ -1,11 +1,11 @@
+import asyncio
 import json
 import time
-import asyncio
+
 from redis.asyncio import Redis
-from app.core.logger import get_logger
+
 from app.api.routes import service, services
-from app.services.bridges.models import Operation
-from app.services.bridges.registry import registry
+from app.core.logger import get_logger
 from app.infrastructure.memory import ShortTermMemory
 from app.infrastructure.sqlite import (
     get_external_id,
@@ -14,12 +14,20 @@ from app.infrastructure.sqlite import (
     save_message,
     set_external_id,
 )
+from app.services.bridges.models import Operation
+from app.services.bridges.registry import registry
 
 logger = get_logger(__name__)
 
 
 async def bridge_signal(session: str, operation: Operation, source = None, **kwargs):
-    print(session, operation, source, kwargs)
+    logger.debug(
+        "bridge_signal session=%s operation=%s source=%s fields=%s",
+        session,
+        operation,
+        source,
+        sorted(kwargs),
+    )
     if source and source != "local":
         future = registry.get(source).signal(session, operation, **kwargs)
 
@@ -57,12 +65,13 @@ async def publish_presence(redis: Redis, persona_id: str, presence: dict) -> Non
             }),
         )
         logger.info(f"[publish_presence] Successfully published presence for persona_id={persona_id}")
-    except Exception as e:
-        logger.error(f"[publish_presence] Error publishing presence for persona_id={persona_id}: {e}", exc_info=True)
+    except Exception:
+        logger.exception(f"[publish_presence] Error publishing presence for persona_id={persona_id}")
 
 
 async def worker_task(redis: Redis) -> None:
     life_tick_at = 0.0
+    unread_sweep_at: dict[str, float] = {}
     logger.info("[worker_task] Worker task started")
     try:
         memory = ShortTermMemory(redis)
@@ -93,8 +102,12 @@ async def worker_task(redis: Redis) -> None:
                                 except Exception:
                                     logger.exception("Failed to update online presence for persona_id=%s", persona_id)
 
-                            if result["became_online"]:
-                                logger.info(f"[worker_task/life_tick] Persona became online: persona_id={persona_id}, processing unread messages")
+                            if result["became_online"] or (
+                                bool(result["presence"].get("online"))
+                                and now - unread_sweep_at.get(persona_id, 0.0) >= 30
+                            ):
+                                unread_sweep_at[persona_id] = now
+                                logger.info("[worker_task/life_tick] Sweeping unread messages for persona_id=%s", persona_id)
                                 unread_actions = await conversation_service.process_unread_messages()
                                 logger.debug(f"[worker_task/life_tick] Processing {len(unread_actions)} unread message actions for persona_id={persona_id}")
                                 
@@ -132,19 +145,27 @@ async def worker_task(redis: Redis) -> None:
                             except Exception:
                                 logger.exception("[worker_task/life_tick] Commitment processing failed for persona_id=%s", persona_id)
 
-                        except Exception as e:
-                            logger.error(f"[worker_task/life_tick] Error processing life_tick for persona_id={persona_id}: {e}", exc_info=True)
+                        except Exception:
+                            logger.exception(f"[worker_task/life_tick] Error processing life_tick for persona_id={persona_id}")
 
                     life_tick_at = now + 30
                     logger.debug(f"[worker_task] Next life_tick scheduled for {life_tick_at}")
 
-                logger.debug(f"[worker_task] Fetching due tasks from memory")
+                logger.debug("[worker_task] Fetching due tasks from memory")
+                # Requeue anything whose worker died mid-task before claiming
+                # new work, so a crash does not permanently lose a reply.
+                try:
+                    await memory.recover_inflight()
+                except Exception:
+                    logger.exception("[worker_task] Failed to recover in-flight tasks")
+
                 due_items = await memory.due(limit=50)
                 logger.debug(f"[worker_task] Got {len(due_items)} due tasks from memory")
                 
                 for item in due_items:
                     payload = item["payload"]
                     item_key = item["key"]
+                    retry_task = False
                     logger.debug(f"[worker_task/process_due_item] Processing task: key={item_key}, payload={payload}")
 
                     try:
@@ -214,12 +235,16 @@ async def worker_task(redis: Redis) -> None:
                             )
                             elapsed = time.time() - start_time
                             logger.info(f"[worker_task/reply] Response generated fresh in {elapsed:.2f}s: conversation_id={conversation_id}, type={response.type}, text_length={len(response.text or '')}")
-                        except Exception as e:
-                            logger.error(f"[worker_task/reply] Error generating reply for conversation_id={conversation_id}: {e}", exc_info=True)
+                        except Exception:
+                            logger.exception(f"[worker_task/reply] Error generating reply for conversation_id={conversation_id}")
                             # Never send a canned fallback: if generation fails,
-                            # abort the task instead of risking an echo.
+                            # retry the task instead of risking an echo. A
+                            # commitment has its own durable retry schedule, so
+                            # settling it is enough there.
                             if commitment_id:
                                 await conversation_service.settle_commitment(int(commitment_id), False)
+                            else:
+                                retry_task = True
                             continue
 
                         # Resolve the provider message id to quote for a reply.
@@ -281,6 +306,12 @@ async def worker_task(redis: Redis) -> None:
                                     "target_message_id": reaction_target,
                                     "reaction": response.reaction,
                                 }))
+                            # A reaction still answers the message, so a pending
+                            # promise is considered kept. Without this the
+                            # commitment stayed claimed and stale recovery
+                            # re-delivered it as a duplicate.
+                            if commitment_id:
+                                await conversation_service.settle_commitment(int(commitment_id), True)
                             continue
 
                         bot_text = response.text or ""
@@ -343,17 +374,29 @@ async def worker_task(redis: Redis) -> None:
                             )
 
 
-                    except Exception as e:
-                        logger.error(f"[worker_task/process_due_item] Error processing item key={item_key}: {e}", exc_info=True)
+                    except Exception:
+                        retry_task = True
+                        logger.exception(f"[worker_task/process_due_item] Error processing item key={item_key}")
+                    finally:
+                        try:
+                            if retry_task:
+                                await memory.retry(item)
+                            else:
+                                await memory.ack(item)
+                        except Exception:
+                            logger.exception(
+                                "[worker_task/process_due_item] Failed to finalize task key=%s",
+                                item_key,
+                            )
 
-                logger.debug(f"[worker_task] Sleeping for 1 second before next iteration")
+                logger.debug("[worker_task] Sleeping for 1 second before next iteration")
                 await asyncio.sleep(1)
                 
-            except Exception as e:
-                logger.error(f"[worker_task] Unexpected error in worker loop: {e}", exc_info=True)
+            except Exception:
+                logger.exception("[worker_task] Unexpected error in worker loop")
                 await asyncio.sleep(1)
                 
     except asyncio.CancelledError:
         logger.info("[worker_task] Worker task cancelled")
-    except Exception as e:
-        logger.error(f"[worker_task] Fatal error in worker task: {e}", exc_info=True)
+    except Exception:
+        logger.exception("[worker_task] Fatal error in worker task")

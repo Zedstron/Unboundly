@@ -10,7 +10,7 @@ from app.domain.awareness import (
     mood_event,
     select_confidant,
 )
-from app.domain.models import Decision
+from app.infrastructure.memory import ShortTermMemory
 from app.infrastructure.sqlite import (
     clear_persona_messages,
     delete_contact,
@@ -20,9 +20,8 @@ from app.infrastructure.sqlite import (
     save_or_update_contact,
     update_contact_annoyance,
 )
-from app.infrastructure.memory import ShortTermMemory
-from app.services.conversation import ConversationService
 from app.services.bridges.models import SocialMessage
+from app.services.conversation import ConversationService
 from tests.test_contacts_and_trust import FakeRedis, dummy_persona
 
 PERSONA_ID = "trust_test_persona"

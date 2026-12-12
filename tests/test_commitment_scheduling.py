@@ -5,13 +5,14 @@ ConversationService wiring that turns "I'll message you tonight" into an actual
 follow-up.
 """
 import random
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
 
 import pytest
 
 from app.domain.models import AgentResponse, Commitment
 from app.domain.scheduling import defer_within_window, resolve_schedule
 from app.infrastructure.ai import parse_agent_response
+from app.infrastructure.memory import ShortTermMemory
 from app.infrastructure.sqlite import (
     cancel_open_commitments,
     claim_due_commitments,
@@ -23,7 +24,6 @@ from app.infrastructure.sqlite import (
     save_commitment,
     settle_commitment,
 )
-from app.infrastructure.memory import ShortTermMemory
 from app.services.bridges.models import SocialMessage
 from app.services.conversation import ConversationService
 from tests.test_contacts_and_trust import FakeRedis, dummy_persona
@@ -43,7 +43,7 @@ async def setup_db():
 # Window resolution
 # ---------------------------------------------------------------------------
 
-NOW = datetime(2026, 1, 1, 12, 0, tzinfo=timezone.utc)
+NOW = datetime(2026, 1, 1, 12, 0, tzinfo=UTC)
 
 
 def test_in_a_bit_resolves_soon_and_keeps_window():
@@ -158,7 +158,7 @@ def test_agent_response_defaults_to_no_commitment():
 @pytest.mark.asyncio
 async def test_commitment_journal_roundtrip_and_claim():
     pid, cid = "commit_persona", "conv-1"
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     record = await save_commitment(
         pid, cid,
@@ -184,7 +184,7 @@ async def test_commitment_journal_roundtrip_and_claim():
 @pytest.mark.asyncio
 async def test_cancel_open_commitments():
     pid, cid = "commit_persona", "conv-cancel"
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     await save_commitment(
         pid, cid, kind="follow_up", window="later_today", topic=None,
         due_at=now + timedelta(hours=2), window_end=now + timedelta(hours=4),
@@ -242,7 +242,7 @@ async def test_schedule_commitment_persists_and_supersedes(monkeypatch):
 async def test_process_due_commitments_queues_when_online(monkeypatch):
     svc = _service(monkeypatch)
     pid = svc.persona["id"]
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     await svc.short_memory.set_presence(pid, {"online": True, "busy": False})
     record = await save_commitment(
@@ -262,7 +262,7 @@ async def test_process_due_commitments_queues_when_online(monkeypatch):
 async def test_process_due_commitments_defers_when_offline(monkeypatch):
     svc = _service(monkeypatch)
     pid = svc.persona["id"]
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     await svc.short_memory.set_presence(pid, {"online": False, "busy": False})
     record = await save_commitment(
@@ -282,7 +282,7 @@ async def test_process_due_commitments_defers_when_offline(monkeypatch):
 async def test_process_due_commitments_expires_after_window(monkeypatch):
     svc = _service(monkeypatch)
     pid = svc.persona["id"]
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     await svc.short_memory.set_presence(pid, {"online": False, "busy": False})
     record = await save_commitment(
@@ -302,7 +302,7 @@ async def test_ingest_reply_cancels_standing_commitment(monkeypatch):
     await clear_persona_messages("trust_test_persona")
     svc = _service(monkeypatch)
     pid = svc.persona["id"]
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     await save_commitment(
         pid, "conv-live", kind="follow_up", window="tonight", topic="plans",

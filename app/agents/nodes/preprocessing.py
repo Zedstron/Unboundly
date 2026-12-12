@@ -1,6 +1,7 @@
 from typing import Any
-from app.core.prompts import get_prompt
+
 from app.agents.state import PersonaGraphState
+from app.core.prompts import get_prompt
 from app.domain.relationship import describe_relationship
 from app.infrastructure.mcp import registry as mcp_registry
 

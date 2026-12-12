@@ -1,17 +1,16 @@
-import asyncio
 import pytest
+
 from app.core.config import settings
 from app.infrastructure.sqlite import (
-    init_db,
-    save_or_update_contact,
-    get_contact,
-    update_contact_trust,
-    list_contacts,
     delete_contact,
+    get_contact,
+    init_db,
+    list_contacts,
+    save_or_update_contact,
+    update_contact_trust,
 )
-from app.domain.models import AgentResponse
-from app.services.conversation import ConversationService
 from app.services.bridges.models import SocialMessage
+from app.services.conversation import ConversationService
 
 
 class FakeRedis:

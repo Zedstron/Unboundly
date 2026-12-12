@@ -1,14 +1,15 @@
-import json
 import asyncio
+import json
+
+from fastapi import APIRouter, Body, HTTPException, WebSocket, WebSocketDisconnect
 from redis.asyncio import Redis
+
 from app.core.logger import get_logger
 from app.domain.models import MessageIn
-from app.services.bridges.registry import registry
 from app.infrastructure.persona import PersonaStore
 from app.services.bridges.models import SocialMessage
+from app.services.bridges.registry import registry
 from app.services.conversation import ConversationService
-from fastapi import APIRouter, Body, HTTPException, WebSocket, WebSocketDisconnect
-
 
 logger = get_logger(__name__)
 
@@ -18,7 +19,7 @@ _redis: Redis | None = None
 
 
 async def init_services(redis: Redis) -> None:
-    global _services, _redis
+    global _redis
     _redis = redis
 
     store = PersonaStore()
@@ -70,7 +71,7 @@ async def update_persona(pid: str, payload: dict = Body(...)):
     logger.info(f"[update_persona] Updating persona: pid={pid}")
     try:
         updated = PersonaStore().save_persona(pid, payload)
-        logger.debug(f"[update_persona] Persona saved to store")
+        logger.debug("[update_persona] Persona saved to store")
 
         current_service = service(pid)
         current_service.update_persona(updated)
@@ -91,7 +92,7 @@ async def get_persona_state(pid: str):
         current_service = service(pid)
         return await current_service.get_state()
     except Exception as exc:
-        logger.error(f"[get_persona_state] Error fetching state for persona_id={pid}: {exc}", exc_info=True)
+        logger.exception(f"[get_persona_state] Error fetching state for persona_id={pid}")
         raise HTTPException(502, detail=str(exc)) from exc
 
 
@@ -110,7 +111,7 @@ async def reset_persona_state_endpoint(pid: str):
             "updated_at": new_state.updated_at.isoformat(),
         }
     except Exception as exc:
-        logger.error(f"[reset_persona_state] Error resetting state for persona_id={pid}: {exc}", exc_info=True)
+        logger.exception(f"[reset_persona_state] Error resetting state for persona_id={pid}")
         raise HTTPException(502, detail=str(exc)) from exc
 
 
@@ -121,7 +122,7 @@ async def update_persona_state_endpoint(pid: str, payload: dict = Body(...)):
         current_service = service(pid)
         mood_values = payload.get("mood", payload)
         if not isinstance(mood_values, dict):
-            raise ValueError("Mood values must be a dictionary")
+            raise TypeError("Mood values must be a dictionary")
         new_state = await current_service.set_mood(mood_values)
         return {
             "status": "updated",
@@ -130,7 +131,7 @@ async def update_persona_state_endpoint(pid: str, payload: dict = Body(...)):
             "updated_at": new_state.updated_at.isoformat(),
         }
     except Exception as exc:
-        logger.error(f"[update_persona_state] Error updating state for persona_id={pid}: {exc}", exc_info=True)
+        logger.exception(f"[update_persona_state] Error updating state for persona_id={pid}")
         raise HTTPException(400, detail=str(exc)) from exc
 
 
@@ -157,7 +158,7 @@ async def send_message(pid: str, payload: MessageIn):
 
         return result
     except Exception as exc:
-        logger.error(f"[send_message] Error processing message for persona_id={pid}: {exc}", exc_info=True)
+        logger.exception(f"[send_message] Error processing message for persona_id={pid}")
         raise HTTPException(502, detail=str(exc)) from exc
 
 @router.get("/{pid}/conversation/{conversation_id}")
@@ -168,7 +169,7 @@ async def events(pid: str, conversation_id: str):
         logger.debug(f"[events] Conversation fetched successfully: conversation_id={conversation_id}")
         return result
     except Exception as exc:
-        logger.error(f"[events] Error fetching conversation: pid={pid}, conversation_id={conversation_id}, error={exc}", exc_info=True)
+        logger.exception(f"[events] Error fetching conversation: pid={pid}, conversation_id={conversation_id}, error=")
         raise HTTPException(502, detail=str(exc)) from exc
 
 @router.delete("/{pid}/conversation/{conversation_id}")
@@ -179,7 +180,7 @@ async def clear_chat(pid: str, conversation_id: str):
         logger.info(f"[clear_chat] Conversation cleared: conversation_id={conversation_id}, deleted_count={deleted}")
         return { "deleted": deleted }
     except Exception as exc:
-        logger.error(f"[clear_chat] Error clearing conversation: pid={pid}, conversation_id={conversation_id}, error={exc}", exc_info=True)
+        logger.exception(f"[clear_chat] Error clearing conversation: pid={pid}, conversation_id={conversation_id}, error=")
         raise HTTPException(502, detail=str(exc)) from exc
 
 @router.delete("/{pid}/conversation/{conversation_id}/messages/{message_id}")
@@ -196,7 +197,7 @@ async def delete_chat_message(pid: str, conversation_id: str, message_id: int):
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error(f"[delete_chat_message] Error deleting message: conversation_id={conversation_id}, message_id={message_id}, error={exc}", exc_info=True)
+        logger.exception(f"[delete_chat_message] Error deleting message: conversation_id={conversation_id}, message_id={message_id}, error=")
         raise HTTPException(502, detail=str(exc)) from exc
 
 @router.websocket("/ws")
@@ -261,8 +262,8 @@ async def websocket_endpoint(websocket: WebSocket):
             logger.debug("[websocket/redis_listener] Client disconnected while sending")
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            logger.error(f"[websocket/redis_listener] Error: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[websocket/redis_listener] Error")
     
     async def handle_client_commands():
         try:
@@ -295,8 +296,8 @@ async def websocket_endpoint(websocket: WebSocket):
             logger.info("[websocket/client_handler] Client disconnected")
         except asyncio.CancelledError:
             raise
-        except Exception as e:
-            logger.error(f"[websocket/client_handler] Error: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[websocket/client_handler] Error")
     
     try:
         logger.debug(f"[websocket] Starting message handlers with {len(subscribed_channels)} subscribed channels")
@@ -347,7 +348,7 @@ async def get_personas(conversation_id: str):
         logger.debug(f"[get_personas] Successfully enriched {len(personas)} personas with presence, messages and mood")
         return personas
     except Exception as exc:
-        logger.error(f"[get_personas] Error fetching personas: conversation_id={conversation_id}, error={exc}", exc_info=True)
+        logger.exception(f"[get_personas] Error fetching personas: conversation_id={conversation_id}, error=")
         raise HTTPException(502, detail=str(exc)) from exc
 
 
@@ -357,7 +358,7 @@ async def get_contacts_endpoint(pid: str):
     try:
         return await list_contacts(pid)
     except Exception as exc:
-        logger.error(f"[get_contacts] Error listing contacts for {pid}: {exc}", exc_info=True)
+        logger.exception(f"[get_contacts] Error listing contacts for {pid}")
         raise HTTPException(500, detail=str(exc)) from exc
 
 
@@ -372,13 +373,13 @@ async def get_contact_endpoint(pid: str, contact_id: str):
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error(f"[get_contact] Error retrieving contact {contact_id}: {exc}", exc_info=True)
+        logger.exception(f"[get_contact] Error retrieving contact {contact_id}")
         raise HTTPException(500, detail=str(exc)) from exc
 
 
 @router.post("/{pid}/contacts")
 @router.put("/{pid}/contacts/{contact_id}")
-async def save_contact_endpoint(pid: str, contact_id: str = None, payload: dict = Body(...)):
+async def save_contact_endpoint(pid: str, contact_id: str | None = None, payload: dict = Body(...)):
     from app.infrastructure.sqlite import save_or_update_contact
     cid = contact_id or payload.get("contact_id")
     if not cid:
@@ -402,7 +403,7 @@ async def save_contact_endpoint(pid: str, contact_id: str = None, payload: dict 
         )
         return saved
     except Exception as exc:
-        logger.error(f"[save_contact] Error saving contact {cid}: {exc}", exc_info=True)
+        logger.exception(f"[save_contact] Error saving contact {cid}")
         raise HTTPException(500, detail=str(exc)) from exc
 
 
@@ -427,7 +428,7 @@ async def update_contact_trust_endpoint(pid: str, contact_id: str, payload: dict
         )
         return updated
     except Exception as exc:
-        logger.error(f"[update_contact_trust] Error updating trust for {contact_id}: {exc}", exc_info=True)
+        logger.exception(f"[update_contact_trust] Error updating trust for {contact_id}")
         raise HTTPException(500, detail=str(exc)) from exc
 
 
@@ -442,5 +443,5 @@ async def delete_contact_endpoint(pid: str, contact_id: str):
     except HTTPException:
         raise
     except Exception as exc:
-        logger.error(f"[delete_contact] Error deleting contact {contact_id}: {exc}", exc_info=True)
+        logger.exception(f"[delete_contact] Error deleting contact {contact_id}")
         raise HTTPException(500, detail=str(exc)) from exc

@@ -1,12 +1,12 @@
-import asyncio
+from datetime import UTC, datetime
+
 import pytest
-from datetime import datetime, timezone
-from app.domain.mood import MoodEngine, MoodState
+
 from app.infrastructure.sqlite import (
-    init_db,
-    save_persona_state,
     get_persona_state,
+    init_db,
     reset_persona_state,
+    save_persona_state,
 )
 from app.services.conversation import ConversationService
 
@@ -84,7 +84,7 @@ async def setup_database():
 @pytest.mark.asyncio
 async def test_sqlite_save_and_get_persona_state():
     mood = {"valence": -0.3, "irritability": 0.8, "arousal": 0.6, "affection": 0.1}
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
 
     await save_persona_state("test_persona", mood, now)
 

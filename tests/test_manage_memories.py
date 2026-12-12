@@ -1,4 +1,3 @@
-import asyncio
 import fnmatch
 
 from scripts.manage_memories import (

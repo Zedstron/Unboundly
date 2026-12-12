@@ -14,10 +14,11 @@ different rhythms and timezones.
 
 from __future__ import annotations
 
+import math
 import random
+from collections.abc import Callable
 from dataclasses import dataclass
 from datetime import datetime, timedelta
-from typing import Callable
 
 from app.domain.models import CommitmentWindow
 
@@ -105,8 +106,7 @@ def defer_within_window(
     minutes = rng.randint(_DEFER_MIN_MINUTES, _DEFER_MAX_MINUTES)
     candidate = now_local + timedelta(minutes=minutes)
     latest = window_end - timedelta(minutes=1)
-    if candidate > latest:
-        candidate = latest
+    candidate = min(candidate, latest)
     if candidate <= now_local:
         candidate = now_local + timedelta(seconds=30)
     return candidate.replace(second=0, microsecond=0)
@@ -179,10 +179,8 @@ def _resolve_fixed(
     due = day.replace(hour=hour, minute=rng.randint(0, 59), second=0, microsecond=0)
 
     earliest = now_local + timedelta(seconds=_MIN_LEAD_SECONDS)
-    if due < earliest:
-        due = earliest
-    if due > window_end:
-        due = window_end
+    due = max(due, earliest)
+    due = min(due, window_end)
 
     return ResolvedSchedule(due_at=due, window_start=window_start, window_end=window_end)
 
@@ -208,7 +206,7 @@ def _safe_probability(value: float) -> float:
         value = float(value)
     except (TypeError, ValueError):
         return 0.0
-    if value != value:  # NaN
+    if math.isnan(value):
         return 0.0
     return max(0.0, min(1.0, value))
 

@@ -1,13 +1,12 @@
 from typing import Any
 
+from app.agents.state import PersonaGraphState
 from app.core.logger import get_logger
 from app.core.prompts import get_prompt
 from app.domain.models import MemoryDecision
 from app.infrastructure.ai import AIProvider
 from app.infrastructure.memory import LongTermMemory, ShortTermMemory
 from app.infrastructure.sqlite import update_contact_trust
-
-from app.agents.state import PersonaGraphState
 
 logger = get_logger(__name__)
 

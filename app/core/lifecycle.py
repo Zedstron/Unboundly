@@ -1,12 +1,14 @@
 import asyncio
+
 from redis.asyncio import Redis
+
+from app.api.routes import init_services
 from app.core.config import settings
 from app.core.logger import get_logger
-from app.api.routes import init_services
-from app.services.workers import worker_task
-from app.infrastructure.sqlite import init_db
 from app.infrastructure.mcp import registry as mcp
+from app.infrastructure.sqlite import init_db
 from app.services.bridges.registry import registry as bridges
+from app.services.workers import worker_task
 
 logger = get_logger(__name__)
 
@@ -62,7 +64,7 @@ class AppContext:
                     self.worker,
                     timeout=1.0,
                 )
-            except (asyncio.CancelledError, asyncio.TimeoutError):
+            except (TimeoutError, asyncio.CancelledError):
                 pass
             except Exception:
                 logger.exception("Error stopping worker")

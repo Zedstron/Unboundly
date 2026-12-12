@@ -1,4 +1,5 @@
 from fastapi import APIRouter, Request
+
 from app.core.web import templates
 
 router = APIRouter()

@@ -1,9 +1,8 @@
 from collections.abc import Sequence
 
+from app.agents.state import PersonaGraphState
 from app.core.logger import get_logger
 from app.infrastructure.ai import AIProvider
-
-from app.agents.state import PersonaGraphState
 
 logger = get_logger(__name__)
 

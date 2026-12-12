@@ -14,8 +14,9 @@ and routed by the normal reply pipeline, so tone and wording stay in the graph.
 
 from __future__ import annotations
 
+from collections.abc import Iterable
 from enum import StrEnum
-from typing import Any, Iterable
+from typing import Any
 
 
 class PesterLevel(StrEnum):
@@ -102,7 +103,7 @@ def evaluate_pestering(
         limit = limits.get(key, 0)
         if limit <= 0:
             return False
-        return int(round(limit * unknown_factor))
+        return round(limit * unknown_factor)
 
     if (
         hourly >= reached("harassed_hourly")

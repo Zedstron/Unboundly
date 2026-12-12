@@ -1,9 +1,10 @@
 """Tests for the structured (text/reply/reaction) message agent output."""
 import pytest
+from pydantic import ValidationError
 
+from app.agents.nodes.postprocessing import postprocess_response_node
 from app.domain.models import AgentResponse
 from app.infrastructure.ai import parse_agent_response
-from app.agents.nodes.postprocessing import postprocess_response_node
 from app.services.bridges.models import SocialMessage
 from app.services.conversation import ConversationService
 
@@ -13,7 +14,7 @@ def test_text_response_requires_text():
     assert response.text == "hello"
     assert response.reaction is None
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         AgentResponse(type="text", text="   ")
 
 
@@ -21,7 +22,7 @@ def test_reply_response_requires_text():
     response = AgentResponse(type="reply", text="answering that")
     assert response.text == "answering that"
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         AgentResponse(type="reply", text="")
 
 
@@ -30,13 +31,13 @@ def test_reaction_response_requires_emoji_and_drops_text():
     assert response.reaction == "😂"
     assert response.text is None
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         AgentResponse(type="reaction", reaction="")
 
 
 @pytest.mark.parametrize("kind", ["voice", "image"])
 def test_unimplemented_types_are_rejected(kind):
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         AgentResponse(type=kind, text="hi")
 
 

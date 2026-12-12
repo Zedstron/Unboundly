@@ -1,6 +1,7 @@
 import json
-from typing import Any
 from pathlib import Path
+from typing import Any
+
 
 class PersonaStore:
     def __init__(self, root="personas") -> None:
@@ -10,7 +11,8 @@ class PersonaStore:
         personas = []
 
         for x in self.path.glob("*.json"):
-            detail = json.load(open(self.path / f"{x.stem}.json", 'r'))
+            with open(self.path / f"{x.stem}.json", 'r') as file:
+                detail = json.load(file)
             personas.append({
                 "id": detail["id"],
                 "name": detail["profile"]["name"],

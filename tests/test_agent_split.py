@@ -1,6 +1,6 @@
-import asyncio
 
 import pytest
+from pydantic import ValidationError
 
 from app.agents.nodes.memory_update import (
     _format_recent_memories,
@@ -118,10 +118,10 @@ def test_agent_response_is_reply_only():
         "commitment": None,
     }
 
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         AgentResponse(type="text", text="")  # empty replies are invalid
 
 
 def test_memory_decision_clamps_trust_factor():
-    with pytest.raises(Exception):
+    with pytest.raises(ValidationError):
         MemoryDecision(trust_factor=5.0)

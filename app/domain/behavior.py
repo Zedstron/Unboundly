@@ -39,7 +39,6 @@ class BehaviorEngine:
         mood: MoodState,
         ctx: BehaviorContext,
     ) -> Decision:
-        hour = self._normalize_hour(ctx.hour)
         idle_minutes = max(0.0, float(ctx.idle_minutes))
 
         # Presence is decided by the life cycle before a message is
@@ -206,7 +205,7 @@ class BehaviorEngine:
         availability = self.p.get("availability")
 
         if not isinstance(availability, dict):
-            raise ValueError("Persona availability configuration is required.")
+            raise TypeError("Persona availability configuration is required.")
 
         hourly = availability.get("online_probability_by_hour")
 

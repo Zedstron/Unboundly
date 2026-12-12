@@ -2,7 +2,7 @@ from typing import Any
 
 from app.core.logger import get_logger
 from app.infrastructure.memory import LongTermMemory, ShortTermMemory
-from app.infrastructure.sqlite import get_conversation, get_contact, list_open_commitments
+from app.infrastructure.sqlite import get_contact, get_conversation, list_open_commitments
 
 logger = get_logger(__name__)
 

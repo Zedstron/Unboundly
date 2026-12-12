@@ -1,28 +1,28 @@
 from __future__ import annotations
 
 from dotenv import load_dotenv
+
 load_dotenv()
 
 import asyncio
 import inspect
 import os
 import threading
-from uuid import uuid4
-from datetime import datetime, timezone
-from concurrent.futures import Future
 from collections.abc import Awaitable, Callable
+from concurrent.futures import Future
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
+from uuid import uuid4
 
 import janus
 from WPP_Whatsapp import Create
 
+from app.core.logger import get_logger
 from app.services.bridges.base import SocialBridge
 from app.services.bridges.future import AwaitableFuture
 from app.services.bridges.models import Operation, SocialMessage
-
-from app.core.logger import get_logger
 
 logger = get_logger("wppbridge")
 
@@ -42,7 +42,11 @@ class _SafeCreate(Create):
             self.onStateChange(state)
 
 def _print_code(**payload: Any) -> None:
-    print(payload)
+    code = payload.get("code") or payload.get("pairingCode")
+    if code:
+        logger.info("WPPConnect pairing code: %s", code)
+    else:
+        logger.debug("WPPConnect code event fields=%s", sorted(payload))
 
 def _print_qr(**payload: Any) -> None:
     ascii_qr = payload.get("asciiQR") or payload.get("qrCode")
@@ -213,7 +217,6 @@ class WhatsAppBridge(SocialBridge):
 
     async def _execute(self, command: Command) -> Any:
         operation = command.operation
-        args = command.args
         kwargs = command.kwargs
 
         if operation == Operation.SEND_MESSAGE:
@@ -375,7 +378,7 @@ class WhatsAppBridge(SocialBridge):
             elif value > 1e11:
                 value /= 1_000
 
-            return datetime.fromtimestamp(value, tz=timezone.utc)
+            return datetime.fromtimestamp(value, tz=UTC)
 
         return None
 

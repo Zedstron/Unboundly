@@ -1,17 +1,18 @@
 from __future__ import annotations
 
-from datetime import datetime, timezone
+from datetime import UTC, datetime
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Literal
 
-from sqlalchemy import delete, func, select, text, update
+from sqlalchemy import and_, delete, func, select, text, update
 from sqlalchemy.ext.asyncio import (
     AsyncSession,
     async_sessionmaker,
     create_async_engine,
 )
-from app.core.models import CommitmentRow, ConversationMessage, PersonaState, Contact, Base
 
+from app.core.models import Base, CommitmentRow, Contact, ConversationMessage, PersonaState
 
 BASE_DIR = Path(__file__).resolve().parents[2]
 
@@ -372,36 +373,59 @@ async def clear_persona_messages(persona_id: str, conversation_id: str | None = 
 
 
 async def get_persona_conversations(persona_id: str) -> list[dict[str, Any]]:
+    # One query instead of the previous N+1 (one extra SELECT per
+    # conversation). The window function picks the newest row per
+    # conversation so the aggregate and its last message arrive together.
+    ranked = (
+        select(
+            ConversationMessage.conversation_id.label("conversation_id"),
+            ConversationMessage.content.label("last_message"),
+            func.row_number()
+            .over(
+                partition_by=ConversationMessage.conversation_id,
+                order_by=(
+                    ConversationMessage.created_at.desc(),
+                    ConversationMessage.id.desc(),
+                ),
+            )
+            .label("rn"),
+        )
+        .where(ConversationMessage.persona_id == persona_id)
+        .subquery()
+    )
+
     async with SessionFactory() as session:
         result = await session.execute(
             select(
                 ConversationMessage.conversation_id,
                 func.count(ConversationMessage.id).label("message_count"),
                 func.max(ConversationMessage.created_at).label("last_message_at"),
+                ranked.c.last_message,
+            )
+            .join(
+                ranked,
+                and_(
+                    ranked.c.conversation_id == ConversationMessage.conversation_id,
+                    ranked.c.rn == 1,
+                ),
             )
             .where(ConversationMessage.persona_id == persona_id)
-            .group_by(ConversationMessage.conversation_id)
-            .order_by(func.max(ConversationMessage.created_at).desc(), ConversationMessage.conversation_id.asc())
-        )
-        conversations: list[dict[str, Any]] = []
-        for row in result.all():
-            last_message = await session.execute(
-                select(ConversationMessage.content)
-                .where(
-                    ConversationMessage.persona_id == persona_id,
-                    ConversationMessage.conversation_id == row.conversation_id,
-                )
-                .order_by(ConversationMessage.created_at.desc(), ConversationMessage.id.desc())
-                .limit(1)
+            .group_by(ConversationMessage.conversation_id, ranked.c.last_message)
+            .order_by(
+                func.max(ConversationMessage.created_at).desc(),
+                ConversationMessage.conversation_id.asc(),
             )
-            content = last_message.scalars().first()
-            conversations.append({
-                "conversation_id": row.conversation_id,
-                "message_count": int(row.message_count),
-                "last_message": content,
-                "last_message_at": row.last_message_at,
-            })
-        return conversations
+        )
+
+    return [
+        {
+            "conversation_id": row.conversation_id,
+            "message_count": int(row.message_count),
+            "last_message": row.last_message,
+            "last_message_at": row.last_message_at,
+        }
+        for row in result.all()
+    ]
 
 
 async def get_last_message(persona_id: str, conversation_id: str) -> dict:
@@ -461,9 +485,9 @@ async def save_persona_state(
     updated_at: datetime | None = None,
 ) -> None:
     if updated_at is None:
-        updated_at = datetime.now(timezone.utc)
+        updated_at = datetime.now(UTC)
     elif updated_at.tzinfo is None:
-        updated_at = updated_at.replace(tzinfo=timezone.utc)
+        updated_at = updated_at.replace(tzinfo=UTC)
 
     async with SessionFactory() as session:
         result = await session.execute(
@@ -494,7 +518,7 @@ async def get_persona_state(persona_id: str) -> dict[str, Any] | None:
 
         updated_at = state_row.updated_at
         if updated_at.tzinfo is None:
-            updated_at = updated_at.replace(tzinfo=timezone.utc)
+            updated_at = updated_at.replace(tzinfo=UTC)
 
         return {
             "persona_id": state_row.persona_id,
@@ -520,7 +544,7 @@ async def get_all_persona_states() -> list[dict[str, Any]]:
         for r in rows:
             updated_at = r.updated_at
             if updated_at.tzinfo is None:
-                updated_at = updated_at.replace(tzinfo=timezone.utc)
+                updated_at = updated_at.replace(tzinfo=UTC)
             states.append({
                 "persona_id": r.persona_id,
                 "mood": {str(k): float(v) for k, v in r.mood.items()},
@@ -549,38 +573,81 @@ def _default_is_unknown(name: str | None) -> bool:
     return not name or name.strip().lower() == "unknown"
 
 
-def _stage_for_trust_value(trust: float) -> str:
-    from app.domain.relationship import RelationshipStage, stage_for_trust
+def _stage_for_trust_value(
+    trust: float,
+    persona_id: str | None = None,
+    *,
+    gender: str | None = None,
+) -> str:
+    from app.domain.relationship import stage_for_trust
 
-    return stage_for_trust(trust).value
+    return stage_for_trust(trust, gender or _persona_gender(persona_id)).value
+
+
+@lru_cache(maxsize=64)
+def _persona_gender(persona_id: str | None) -> str | None:
+    """Resolve a persona's configured gender for relationship staging.
+
+    ``stage_for_trust`` needs it to choose boyfriend vs girlfriend in the
+    0.78-0.88 band. Without it every derived stage in that band fell through
+    to the generic "partner" fallback.
+    """
+    if not persona_id:
+        return None
+
+    try:
+        from app.infrastructure.persona import PersonaStore
+
+        persona = PersonaStore().get_persona(persona_id)
+    except Exception:
+        return None
+
+    profile = persona.get("profile")
+    return profile.get("gender") if isinstance(profile, dict) else None
 
 
 async def _backfill_relationships() -> None:
-    """Backfill relationship stages for legacy contact rows missing one."""
-    from app.domain.relationship import stage_for_trust
+    """Backfill or repair derived relationship stages on legacy contact rows.
+
+    Rows with no stage are computed from trust. Rows stuck on the generic
+    ``partner`` value while their trust sits in the gender-aware romantic band
+    are recomputed too, repairing contacts saved before persona gender was
+    passed to the resolver.
+    """
 
     async with SessionFactory() as session:
-        result = await session.execute(
-            select(Contact).where(Contact.relationship.is_(None))
-        )
+        result = await session.execute(select(Contact))
         rows = result.scalars().all()
+        changed = False
         for row in rows:
-            row.relationship = stage_for_trust(float(row.trust)).value
-        if rows:
+            trust = float(row.trust)
+            stored = (row.relationship or "").strip()
+
+            if not stored:
+                row.relationship = _stage_for_trust_value(trust, persona_id=row.persona_id)
+                changed = True
+                continue
+
+            if stored == "partner" and 0.78 <= trust < 0.88:
+                row.relationship = _stage_for_trust_value(trust, persona_id=row.persona_id)
+                changed = True
+
+        if changed:
             await session.commit()
 
 
 async def _contact_row_dict(row: Contact) -> dict[str, Any]:
-    from app.domain.relationship import RelationshipStage, stage_for_trust, relationship_payload
+    from app.domain.relationship import RelationshipStage, relationship_payload
 
+    gender = _persona_gender(row.persona_id)
     stored = (row.relationship or "").strip()
-    stage_value = stored or stage_for_trust(float(row.trust)).value
+    stage_value = stored or _stage_for_trust_value(float(row.trust), gender=gender)
     try:
         RelationshipStage(stage_value)
     except ValueError:
-        stage_value = stage_for_trust(float(row.trust)).value
+        stage_value = _stage_for_trust_value(float(row.trust), gender=gender)
 
-    payload = relationship_payload(float(row.trust))
+    payload = relationship_payload(float(row.trust), gender)
     return {
         "id": row.id,
         "persona_id": row.persona_id,
@@ -614,7 +681,7 @@ async def save_or_update_contact(
     ``relationship`` is omitted the stage is derived from trust; passing a
     valid stage name pins it (e.g. "family" or "blocked").
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     clamped_trust = max(-1.0, min(1.0, float(trust)))
     from app.domain.relationship import RelationshipStage
 
@@ -632,7 +699,8 @@ async def save_or_update_contact(
                 contact_id=contact_id,
                 name=name,
                 trust=clamped_trust,
-                relationship=relationship or _stage_for_trust_value(clamped_trust),
+                relationship=relationship
+                or _stage_for_trust_value(clamped_trust, persona_id=persona_id),
                 source=source,
                 is_unknown=_default_is_unknown(name) if is_unknown is None else bool(is_unknown),
                 created_at=now,
@@ -678,9 +746,13 @@ async def update_contact_trust(
     their status) unless the caller explicitly overrides it. That prevents a
     reply from silently un-vetting a contact.
     """
-    now = datetime.now(timezone.utc)
+    from app.domain.relationship import RelationshipStage
+
+    # Pinned stages are never re-derived from trust.
+    _PINNED_STAGES = {RelationshipStage.FAMILY.value, RelationshipStage.BLOCKED.value}
+
     async def _update() -> dict[str, Any]:
-        now = datetime.now(timezone.utc)
+        now = datetime.now(UTC)
         async with SessionFactory() as session:
             result = await session.execute(
                 select(Contact).where(
@@ -696,7 +768,7 @@ async def update_contact_trust(
                     contact_id=contact_id,
                     name=name or "Unknown",
                     trust=new_trust,
-                    relationship=_stage_for_trust_value(new_trust),
+                    relationship=_stage_for_trust_value(new_trust, persona_id=persona_id),
                     source=source,
                     is_unknown=True if is_unknown is None else bool(is_unknown),
                     created_at=now,
@@ -709,7 +781,7 @@ async def update_contact_trust(
                 # Trust drives the stage unless the stage was pinned manually
                 # (or the caller explicitly pinned one just now).
                 if (row.relationship or "") not in _PINNED_STAGES:
-                    row.relationship = _stage_for_trust_value(new_trust)
+                    row.relationship = _stage_for_trust_value(new_trust, persona_id=persona_id)
                 if relationship:
                     try:
                         RelationshipStage(relationship)
@@ -727,10 +799,6 @@ async def update_contact_trust(
             await session.commit()
             await session.refresh(row)
             return await _contact_row_dict(row)
-
-    from app.domain.relationship import RelationshipStage
-
-    _PINNED_STAGES = {RelationshipStage.FAMILY.value, RelationshipStage.BLOCKED.value}
 
     return await _update()
 
@@ -838,7 +906,7 @@ def _as_utc(value: datetime | None) -> datetime | None:
     if value is None:
         return None
     if value.tzinfo is None:
-        return value.replace(tzinfo=timezone.utc)
+        return value.replace(tzinfo=UTC)
     return value
 
 
@@ -876,7 +944,7 @@ async def save_commitment(
     sender_name: str | None = None,
 ) -> dict[str, Any]:
     """Persist a newly promised follow-up."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     async with SessionFactory() as session:
         row = CommitmentRow(
             persona_id=persona_id,
@@ -941,7 +1009,7 @@ async def claim_due_commitments(
     The guarded ``UPDATE ... WHERE status='pending'`` makes the claim safe
     across concurrent workers: only one caller flips a row to ``sending``.
     """
-    now = _as_utc(now) or datetime.now(timezone.utc)
+    now = _as_utc(now) or datetime.now(UTC)
     claimed: list[dict[str, Any]] = []
     async with SessionFactory() as session:
         rows = (
@@ -983,7 +1051,7 @@ async def claim_due_commitments(
 
 async def reschedule_commitment(commitment_id: int, due_at: datetime) -> bool:
     """Return a claimed promise to the queue at a later instant within its window."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     async with SessionFactory() as session:
         result = await session.execute(
             update(CommitmentRow)
@@ -1001,7 +1069,7 @@ async def settle_commitment(commitment_id: int, status: str) -> bool:
     """Finalize a commitment (``fulfilled``, ``expired`` or ``cancelled``)."""
     if status not in ("fulfilled", "expired", "cancelled"):
         raise ValueError(f"invalid commitment status: {status}")
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     async with SessionFactory() as session:
         result = await session.execute(
             update(CommitmentRow)
@@ -1017,7 +1085,7 @@ async def settle_commitment(commitment_id: int, status: str) -> bool:
 
 async def cancel_open_commitments(persona_id: str, conversation_id: str) -> int:
     """Cancel standing promises for a conversation (persona answered first)."""
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     async with SessionFactory() as session:
         result = await session.execute(
             update(CommitmentRow)
@@ -1055,7 +1123,7 @@ async def recover_stale_commitments(
     Gives at-least-once delivery for promises; a rare duplicate follow-up is
     preferable to a promise silently never being kept.
     """
-    now = datetime.now(timezone.utc)
+    now = datetime.now(UTC)
     async with SessionFactory() as session:
         result = await session.execute(
             update(CommitmentRow)

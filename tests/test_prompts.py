@@ -1,5 +1,5 @@
-from app.infrastructure.persona import PersonaStore
 from app.core.prompts import get_prompt
+from app.infrastructure.persona import PersonaStore
 
 
 def test_persona_prompt_uses_kwargs_values():

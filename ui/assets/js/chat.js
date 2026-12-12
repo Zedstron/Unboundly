@@ -168,18 +168,26 @@ async function loadPersonas() {
     }
 }
 
+function clearMessages() {
+    messagesBox.querySelectorAll('.msg').forEach(message => message.remove());
+    messageTickMap.clear();
+    messageElMap.clear();
+}
+
 function showHome() {
     personaId = false;
     emptyState.style.display = 'flex';
     chatMain.style.display = 'none';
     chatArea.classList.remove('has-chat');
     input.value = '';
-    messagesBox.querySelectorAll('.msg').forEach(message => message.remove());
-    messageTickMap.clear();
-    messageElMap.clear();
+    clearMessages();
 }
 
 async function loadConversation() {
+    // The rendered message list is not keyed by conversation, so clear it
+    // before appending a different history. Without this, switching personas
+    // duplicated every message in the transcript.
+    clearMessages();
     try {
         const r = await fetch(`/api/${personaId}/conversation/` + getConversationId());
         const messages = await r.json();

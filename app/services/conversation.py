@@ -1,12 +1,14 @@
 import json
 import random
-from typing import Any
-from time import time
 import time as time_module
-from app.core.logger import get_logger
-from datetime import datetime, timedelta, timezone
+from datetime import UTC, datetime, timedelta
+from time import time
+from typing import Any
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
-from app.domain.mood import MoodEngine, MoodState
+
+from app.agents.persona_graph import PersonaAgentGraph
+from app.core.config import settings
+from app.core.logger import get_logger
 from app.domain.awareness import (
     PesterLevel,
     annoyance_increment,
@@ -16,44 +18,47 @@ from app.domain.awareness import (
     mood_event,
     select_confidant,
 )
-from app.infrastructure.memory import ShortTermMemory
-from app.domain.models import AgentResponse, Commitment, Decision
-from app.domain.scheduling import defer_within_window, resolve_schedule
-from app.services.bridges.models import SocialMessage, Operation
 from app.domain.behavior import BehaviorContext, BehaviorEngine
-from app.agents.persona_graph import PersonaAgentGraph
-from app.services.bridges.registry import registry
-
-from app.core.config import settings
+from app.domain.models import AgentResponse, Commitment, Decision
+from app.domain.mood import MoodEngine, MoodState
+from app.domain.scheduling import defer_within_window, resolve_schedule
+from app.infrastructure.memory import ShortTermMemory
 from app.infrastructure.sqlite import (
+    cancel_open_commitments,
+    claim_due_commitments,
     clear_conversation,
+    count_unanswered_user_messages,
     delete_message,
-    get_unread_user_messages,
+    find_conversation_by_sender,
+    get_commitment,
+    get_contact,
     get_conversation,
     get_inactive_conversations,
     get_last_message,
     get_last_user_message,
+    get_message_by_external_id,
+    get_unread_user_messages,
+    list_contacts,
     mark_message_seen_for_persona,
     mark_messages_seen,
-    save_message,
-    save_persona_state,
-    get_persona_state as get_persona_state_db,
-    reset_persona_state as reset_persona_state_db,
-    get_contact,
-    get_message_by_external_id,
-    count_unanswered_user_messages,
-    find_conversation_by_sender,
-    list_contacts,
-    update_contact_annoyance,
-    cancel_open_commitments,
-    claim_due_commitments,
-    get_commitment,
     recover_stale_commitments,
     reschedule_commitment,
     save_commitment,
+    save_message,
+    save_persona_state,
+    update_contact_annoyance,
+)
+from app.infrastructure.sqlite import (
+    get_persona_state as get_persona_state_db,
+)
+from app.infrastructure.sqlite import (
+    reset_persona_state as reset_persona_state_db,
+)
+from app.infrastructure.sqlite import (
     settle_commitment as settle_commitment_db,
 )
-
+from app.services.bridges.models import Operation, SocialMessage
+from app.services.bridges.registry import registry
 
 logger = get_logger(__name__)
 
@@ -99,7 +104,7 @@ class ConversationService:
                 except Exception:
                     logger.exception("Failed bridge operation %s for persona %s", operation, self.persona["id"])
 
-    async def mark_conversation_seen(self, conversation_id: str, source: str = None, up_to_message_id: int | None = None) -> list[int]:
+    async def mark_conversation_seen(self, conversation_id: str, source: str | None = None, up_to_message_id: int | None = None) -> list[int]:
         seen_ids = await mark_messages_seen(
             conversation_id,
             persona_id=self.persona["id"],
@@ -203,7 +208,7 @@ class ConversationService:
                 event = pester_event
                 logger.info(f"[ConversationService.ingest] Pestering detected: level={pester_level.value}, event={event}")
             else:
-                logger.debug(f"[ConversationService.ingest] Classifying event")
+                logger.debug("[ConversationService.ingest] Classifying event")
                 event = await self._classify_event(message.text)
 
             logger.debug(f"[ConversationService.ingest] Event classified as: {event}")
@@ -275,13 +280,13 @@ class ConversationService:
 
                 return { "message_id": message_id }
 
-            logger.info(f"[ConversationService.ingest] Decision: REPLY_NOW, scheduling immediate reply")
+            logger.info("[ConversationService.ingest] Decision: REPLY_NOW, scheduling immediate reply")
             await self._schedule_reply(self._reply_task_payload(message, message_id), time())
             logger.debug(f"[ConversationService.ingest] Scheduled reply_pending task immediately: conversation_id={message.chat_id}")
 
             return { "message_id": message_id }
-        except Exception as e:
-            logger.error(f"[ConversationService.ingest] Error during ingest: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[ConversationService.ingest] Error during ingest")
             raise
 
     async def _record_and_assess_contact(
@@ -332,8 +337,8 @@ class ConversationService:
         hours = 0.0
         if isinstance(updated_at, datetime):
             if updated_at.tzinfo is None:
-                updated_at = updated_at.replace(tzinfo=timezone.utc)
-            hours = max(0.0, (datetime.now(timezone.utc) - updated_at).total_seconds() / 3600)
+                updated_at = updated_at.replace(tzinfo=UTC)
+            hours = max(0.0, (datetime.now(UTC) - updated_at).total_seconds() / 3600)
 
         rate = float(cfg.get("annoyance_decay_per_hour", 0.08))
         decayed = decay_annoyance(float(contact.get("annoyance", 0.0)), hours, rate)
@@ -499,8 +504,8 @@ class ConversationService:
                 kind=commitment.kind.value,
                 window=commitment.window,
                 topic=(commitment.topic or None),
-                due_at=schedule.due_at.astimezone(timezone.utc),
-                window_end=schedule.window_end.astimezone(timezone.utc),
+                due_at=schedule.due_at.astimezone(UTC),
+                window_end=schedule.window_end.astimezone(UTC),
                 source=source,
                 sender_id=sender_id,
                 sender_name=sender_name,
@@ -534,7 +539,7 @@ class ConversationService:
         whether the moment is still right.
         """
         persona_id = self.persona["id"]
-        now_utc = datetime.now(timezone.utc)
+        now_utc = datetime.now(UTC)
 
         # A worker that died mid-delivery leaves a row in ``sending``; requeue
         # it so a promise is not silently lost (at-least-once).
@@ -575,7 +580,7 @@ class ConversationService:
             # still time, otherwise let it expire rather than texting at 4am.
             if local_now < record["window_end"] and record["attempts"] < 3:
                 next_due = defer_within_window(local_now, record["window_end"], rng=random.Random())
-                await reschedule_commitment(record["id"], next_due.astimezone(timezone.utc))
+                await reschedule_commitment(record["id"], next_due.astimezone(UTC))
                 logger.info(
                     "[ConversationService.process_due_commitments] Deferred follow-up #%s to %s",
                     record["id"], next_due.isoformat(),
@@ -603,7 +608,7 @@ class ConversationService:
             local_now = self._local_now()
             if local_now < record["window_end"]:
                 next_due = defer_within_window(local_now, record["window_end"], rng=random.Random())
-                await reschedule_commitment(commitment_id, next_due.astimezone(timezone.utc))
+                await reschedule_commitment(commitment_id, next_due.astimezone(UTC))
                 logger.info(
                     "[ConversationService.settle_commitment] Requeued #%s after failed delivery to %s",
                     commitment_id, next_due.isoformat(),
@@ -729,7 +734,7 @@ class ConversationService:
             try:
                 await self.short_memory.set_json(
                     flag_key,
-                    {"processed_at": datetime.now(timezone.utc).isoformat()},
+                    {"processed_at": datetime.now(UTC).isoformat()},
                     ttl=7 * 24 * 60 * 60,
                 )
             except Exception:
@@ -739,7 +744,7 @@ class ConversationService:
         self,
         conversation_id: str,
         initiative: str | None = None,
-        source: str = None,
+        source: str | None = None,
         sender_id: str | None = None,
         sender_name: str | None = None,
         text: str | None = None,
@@ -750,16 +755,16 @@ class ConversationService:
     ) -> AgentResponse:
         logger.info(f"[ConversationService.generate_reply] Generating reply for conversation_id={conversation_id}, persona_id={self.persona['id']}")
         try:
-            logger.debug(f"[ConversationService.generate_reply] Marking conversation messages as seen before typing")
+            logger.debug("[ConversationService.generate_reply] Marking conversation messages as seen before typing")
             await self.mark_conversation_seen(conversation_id, source=source)
 
             # Route typing indicator ONLY to local UI if source is local
             if source is None or source == "local":
-                logger.debug(f"[ConversationService.generate_reply] Publishing typing indicator to UI")
+                logger.debug("[ConversationService.generate_reply] Publishing typing indicator to UI")
                 await self.short_memory.publish_typing(self.persona["id"], conversation_id, True)
 
             try:
-                logger.debug(f"[ConversationService.generate_reply] Invoking persona LangGraph")
+                logger.debug("[ConversationService.generate_reply] Invoking persona LangGraph")
                 start = time_module.time()
                 state = self.states.get(conversation_id) or await self._load_state()
                 self.states[conversation_id] = state
@@ -782,10 +787,10 @@ class ConversationService:
                 return response
             finally:
                 if source is None or source == "local":
-                    logger.debug(f"[ConversationService.generate_reply] Clearing typing indicator")
+                    logger.debug("[ConversationService.generate_reply] Clearing typing indicator")
                     await self.short_memory.publish_typing(self.persona["id"], conversation_id, False)
-        except Exception as e:
-            logger.error(f"[ConversationService.generate_reply] Error generating reply: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[ConversationService.generate_reply] Error generating reply")
             raise
 
 
@@ -821,7 +826,7 @@ class ConversationService:
                 values = {**baseline, **stored_mood}
                 updated_at = datetime.fromisoformat(stored["updated_at"])
                 if updated_at.tzinfo is None:
-                    updated_at = updated_at.replace(tzinfo=timezone.utc)
+                    updated_at = updated_at.replace(tzinfo=UTC)
                 state = MoodState(values=values, updated_at=updated_at)
                 self.current_state = state
                 try:
@@ -833,7 +838,7 @@ class ConversationService:
             logger.warning(f"[ConversationService._load_state] Failed to load state from Redis for persona_id={self.persona['id']}: {e}")
 
 
-        state = MoodState(dict(self.persona["mood"]["baseline"]), datetime.now(timezone.utc))
+        state = MoodState(dict(self.persona["mood"]["baseline"]), datetime.now(UTC))
         self.current_state = state
         return state
 
@@ -874,7 +879,7 @@ class ConversationService:
             logger.warning(f"[ConversationService.reset_state] Error deleting state from Redis: {e}")
 
         baseline = dict(self.persona.get("mood", {}).get("baseline", {}))
-        self.current_state = MoodState(baseline, datetime.now(timezone.utc))
+        self.current_state = MoodState(baseline, datetime.now(UTC))
         self.states.clear()
         logger.info(f"[ConversationService.reset_state] Mood state reset to baseline for persona_id={self.persona['id']}")
         return self.current_state
@@ -886,7 +891,7 @@ class ConversationService:
         for k, v in mood_values.items():
             new_values[k] = float(v)
 
-        new_state = MoodState(new_values, datetime.now(timezone.utc))
+        new_state = MoodState(new_values, datetime.now(UTC))
 
         await self._save_state(new_state)
         return new_state
@@ -911,7 +916,7 @@ class ConversationService:
             
             await self._save_state(state)
 
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             local_now = self._local_now()
             probability = self.behavior.online_probability(local_now.hour, state)
             logger.debug(f"[ConversationService.life_tick] Online probability at local hour {local_now.hour}: {probability:.2%}")
@@ -946,27 +951,44 @@ class ConversationService:
                 "changed": changed,
                 "became_online": became_online,
             }
-        except Exception as e:
-            logger.error(f"[ConversationService.life_tick] Error in life_tick: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[ConversationService.life_tick] Error in life_tick")
             raise
 
     async def get_presence(self) -> dict:
+        """Return the persisted presence without mutating it.
+
+        Presence is owned by ``life_tick`` (the worker). Lazily rolling a tick
+        here made every read a write and raced the background worker, so a
+        missing presence is simply reported as offline until the next tick.
+        """
         presence = await self.short_memory.get_presence(self.persona["id"])
 
         if presence:
             return presence
 
-        result = await self.life_tick()
-        return result["presence"]
+        return {
+            "online": False,
+            "busy": False,
+            "last_seen": None,
+            "probability": 0.0,
+        }
 
     async def process_unread_messages(self) -> list[dict]:
         logger.info(f"[ConversationService.process_unread_messages] Processing unread messages for persona_id={self.persona['id']}")
         try:
-            now = datetime.now(timezone.utc)
+            now = datetime.now(UTC)
             actions = []
             state = await self._load_state()
             logger.debug(f"[ConversationService.process_unread_messages] Loaded state: {state.values}")
 
+            presence = await self.get_presence()
+            if not presence.get("online"):
+                # Do not mark messages as seen while the persona is offline.
+                logger.debug("[ConversationService.process_unread_messages] Persona offline; leaving messages unread")
+                return []
+
+            busy = bool(presence.get("busy"))
             unread_messages = await get_unread_user_messages(self.persona["id"])
             logger.debug(f"[ConversationService.process_unread_messages] Found {len(unread_messages)} unread messages")
 
@@ -998,16 +1020,13 @@ class ConversationService:
                     )
                     continue
 
-                event = await self._classify_event(message["content"])
-                state = self.mood.update(state, event)
-
-                self.states[message["conversation_id"]] = state
-                logger.debug(f"[ConversationService.process_unread_messages] Event classified as: {event}, mood updated: {state.values}")
-
+                # The event was already classified and applied to mood by
+                # ``ingest`` when the message arrived. Re-classifying here
+                # mutated mood a second time and spent another LLM call.
                 created_at = message["created_at"]
 
                 if created_at.tzinfo is None:
-                    created_at = created_at.replace(tzinfo=timezone.utc)
+                    created_at = created_at.replace(tzinfo=UTC)
 
                 idle_minutes = max(0.0, (now - created_at).total_seconds() / 60)
                 logger.debug(f"[ConversationService.process_unread_messages] Message idle time: {idle_minutes:.1f} minutes")
@@ -1019,7 +1038,7 @@ class ConversationService:
                         idle_minutes=idle_minutes,
                         unread=True,
                         online=True,
-                        busy=bool((await self.get_presence()).get("busy")),
+                        busy=busy,
                     ),
                 )
                 logger.debug(f"[ConversationService.process_unread_messages] Behavior decision: {decision.value}")
@@ -1036,9 +1055,6 @@ class ConversationService:
                     "reply_to_message_id": message.get("reply_to_message_id"),
                     "reply_to_text": message.get("reply_to_text"),
                 })
-
-            await self._save_state(state)
-            logger.debug(f"[ConversationService.process_unread_messages] State saved after processing all messages")
 
             logger.debug(f"[ConversationService.process_unread_messages] Processing {len(actions)} actions")
             for action in actions:
@@ -1090,8 +1106,8 @@ class ConversationService:
 
             logger.info(f"[ConversationService.process_unread_messages] Processed {len(actions)} unread messages")
             return actions
-        except Exception as e:
-            logger.error(f"[ConversationService.process_unread_messages] Error processing unread messages: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[ConversationService.process_unread_messages] Error processing unread messages")
             raise
 
     async def _classify_event(self, text: str) -> str:
@@ -1107,9 +1123,17 @@ class ConversationService:
             logger.debug(f"[ConversationService._classify_event] AI selected event: {event_name}")
             return event_name
         except Exception as exc:
-            logger.warning(f"[ConversationService._classify_event] AI event classification failed, falling back to keyword matching: {exc}")
-
-        return allowed_events[0]
+            # A classifier failure must not invent an emotional event. The old
+            # fallback returned the first configured event (usually
+            # "compliment"), which silently made the persona happy/angry on
+            # every outage. "neutral" matches no event_weights entry, so the
+            # mood only decays normally.
+            logger.warning(
+                "[ConversationService._classify_event] AI event classification failed, "
+                "using neutral event: %s",
+                exc,
+            )
+            return "neutral"
 
     def _delay_seconds(self, state: MoodState, text: str) -> float:
         delay_config = self.persona.get("availability", {}).get("delay_seconds", {})
@@ -1142,7 +1166,7 @@ class ConversationService:
 
         idle_config = cfg.get("idle_minutes_before_follow_up", cfg.get("minimum_idle_minutes", 4320))
         minimum_idle = self._minimum_duration(idle_config, default=4320)
-        cutoff = datetime.now(timezone.utc) - timedelta(minutes=minimum_idle)
+        cutoff = datetime.now(UTC) - timedelta(minutes=minimum_idle)
         candidates = await get_inactive_conversations(self.persona["id"], cutoff)
         if not candidates:
             return 0
@@ -1176,9 +1200,9 @@ class ConversationService:
 
             last_user_at = possible_candidate["last_user_at"]
             if last_user_at.tzinfo is None:
-                last_user_at = last_user_at.replace(tzinfo=timezone.utc)
+                last_user_at = last_user_at.replace(tzinfo=UTC)
 
-            idle_minutes = (datetime.now(timezone.utc) - last_user_at).total_seconds() / 60
+            idle_minutes = (datetime.now(UTC) - last_user_at).total_seconds() / 60
             if idle_minutes >= threshold:
                 candidate = possible_candidate
                 break
@@ -1278,4 +1302,4 @@ class ConversationService:
             return datetime.now(ZoneInfo(timezone_name))
         except ZoneInfoNotFoundError:
             logger.warning("Unknown persona timezone %r; using UTC", timezone_name)
-            return datetime.now(timezone.utc)
+            return datetime.now(UTC)

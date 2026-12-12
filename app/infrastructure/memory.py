@@ -1,9 +1,28 @@
 import json
-import time
 import math
+import time
 import uuid
 from typing import Any, Protocol
+
 from redis.asyncio import Redis
+
+from app.core.logger import get_logger
+
+logger = get_logger(__name__)
+
+SCHEDULE_KEY = "persona:schedule"
+INFLIGHT_KEY = "persona:schedule:inflight"
+
+# A claimed task stays visible here until the worker acks it. If the process
+# dies mid-task the lease expires and ``recover_inflight`` requeues it, so a
+# transient crash cannot silently swallow a reply.
+TASK_LEASE_SECONDS = 300
+MAX_TASK_ATTEMPTS = 3
+
+# Long-term memory is a bounded working set: cap the number of records per
+# persona and let stale ones expire so search cost cannot grow without limit.
+LONG_MEMORY_MAX_RECORDS = 500
+LONG_MEMORY_TTL_SECONDS = 180 * 24 * 60 * 60
 
 class Embeddings(Protocol):
     async def embed(self, text: str) -> list[float]: ...
@@ -17,22 +36,57 @@ class LongTermMemory:
         embedding = await self.embeddings.embed(memory["content"])
         record = {**memory, "embedding": embedding}
         index_key = f"persona:memory:long:index:{key}"
+        order_key = f"persona:memory:long:order:{key}"
         record_key = f"persona:memory:long:{key}:{uuid.uuid4().hex}"
 
-        await self.redis.set(record_key, json.dumps(record))
+        await self.redis.set(
+            record_key,
+            json.dumps(record),
+            ex=LONG_MEMORY_TTL_SECONDS,
+        )
         await self.redis.sadd(index_key, record_key)
+        await self.redis.expire(index_key, LONG_MEMORY_TTL_SECONDS * 2)
+        await self.redis.zadd(order_key, {record_key: time.time()})
+        await self.redis.expire(order_key, LONG_MEMORY_TTL_SECONDS * 2)
+
+        await self._trim(index_key, order_key)
+
+    async def _trim(self, index_key: str, order_key: str) -> None:
+        """Drop the oldest records once a persona exceeds the cap."""
+        count = int(await self.redis.zcard(order_key))
+        overflow = count - LONG_MEMORY_MAX_RECORDS
+        if overflow <= 0:
+            return
+
+        oldest = await self.redis.zrange(order_key, 0, overflow - 1)
+        if not oldest:
+            return
+
+        await self.redis.delete(*oldest)
+        await self.redis.srem(index_key, *oldest)
+        await self.redis.zrem(order_key, *oldest)
 
     async def search(self, key: str, query: str, limit: int = 10) -> list[dict[str, Any]]:
         query_vector = await self.embeddings.embed(query)
-        keys = await self.redis.smembers(f"persona:memory:long:index:{key}")
+        keys = list(await self.redis.smembers(f"persona:memory:long:index:{key}"))
+
+        if not keys:
+            return []
+
+        # Fetch all candidate records in one round trip instead of one GET per
+        # memory. Scoring is still linear, but the cap above bounds it.
+        raw_records = await self.redis.mget(keys)
 
         records = []
-        for key in keys:
-            raw = await self.redis.get(key)
+        for raw in raw_records:
             if not raw:
                 continue
 
-            record = json.loads(raw)
+            try:
+                record = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+
             vector = record.pop("embedding", [])
             score = self._cosine(query_vector, vector)
             records.append((score, record))
@@ -126,21 +180,110 @@ class ShortTermMemory:
 
     async def schedule(self, key: str, payload: dict[str, Any], due_at: float) -> None:
         item = json.dumps({"id": uuid.uuid4().hex, "key": key, "payload": payload})
-        await self.redis.zadd("persona:schedule", {item: due_at})
+        await self.redis.zadd(SCHEDULE_KEY, {item: due_at})
 
     async def due(self, now: float | None = None, limit: int = 50) -> list[dict[str, Any]]:
         now = now or time.time()
-        rows = await self.redis.zrangebyscore("persona:schedule", 0, now, start=0, num=limit)
+        rows = await self.redis.zrangebyscore(SCHEDULE_KEY, 0, now, start=0, num=limit)
 
         due_items = []
         for row in rows:
             # Claim each exact item.  The old zremrangebyscore call removed
             # every due task, including tasks beyond ``limit`` and tasks
             # added by another worker between the read and delete.
-            if await self.redis.zrem("persona:schedule", row):
-                due_items.append(json.loads(row))
+            if not await self.redis.zrem(SCHEDULE_KEY, row):
+                continue
+
+            try:
+                item = json.loads(row)
+            except (TypeError, json.JSONDecodeError):
+                logger.warning("Discarding malformed scheduled task: %r", row)
+                continue
+
+            if not isinstance(item, dict):
+                continue
+
+            # Keep a lease on the claimed task until it is acked. The raw JSON
+            # is retained so ack/retry can address the exact zset member.
+            item["_raw"] = row
+            await self.redis.zadd(INFLIGHT_KEY, {row: now + TASK_LEASE_SECONDS})
+            due_items.append(item)
 
         return due_items
+
+    async def ack(self, item: dict[str, Any]) -> None:
+        """Mark a claimed task as finished so its lease is released."""
+        raw = item.get("_raw")
+        if raw:
+            await self.redis.zrem(INFLIGHT_KEY, raw)
+
+    async def retry(
+        self,
+        item: dict[str, Any],
+        delay: float = 60.0,
+        now: float | None = None,
+    ) -> bool:
+        """Release a failed task and requeue it with backoff.
+
+        Returns False when the attempt budget is exhausted (the task is then
+        dropped rather than retried forever).
+        """
+        now = now or time.time()
+        raw = item.get("_raw")
+        if raw:
+            await self.redis.zrem(INFLIGHT_KEY, raw)
+
+        payload = dict(item.get("payload") or {})
+        attempts = int(payload.get("_attempts", 0)) + 1
+        if attempts > MAX_TASK_ATTEMPTS:
+            logger.error(
+                "Dropping scheduled task after %s attempts: key=%s payload=%s",
+                MAX_TASK_ATTEMPTS,
+                item.get("key"),
+                payload,
+            )
+            return False
+
+        payload["_attempts"] = attempts
+        await self.schedule(item.get("key", "reply_pending"), payload, now + delay)
+        return True
+
+    async def recover_inflight(self, now: float | None = None, limit: int = 50) -> int:
+        """Requeue tasks whose lease expired because the worker died."""
+        now = now or time.time()
+        rows = await self.redis.zrangebyscore(INFLIGHT_KEY, 0, now, start=0, num=limit)
+
+        recovered = 0
+        for raw in rows:
+            if not await self.redis.zrem(INFLIGHT_KEY, raw):
+                continue
+
+            try:
+                item = json.loads(raw)
+            except (TypeError, json.JSONDecodeError):
+                continue
+
+            if not isinstance(item, dict):
+                continue
+
+            payload = dict(item.get("payload") or {})
+            attempts = int(payload.get("_attempts", 0)) + 1
+            if attempts > MAX_TASK_ATTEMPTS:
+                logger.error(
+                    "Dropping expired task after %s attempts: key=%s",
+                    MAX_TASK_ATTEMPTS,
+                    item.get("key"),
+                )
+                continue
+
+            payload["_attempts"] = attempts
+            await self.schedule(item.get("key", "reply_pending"), payload, now)
+            recovered += 1
+
+        if recovered:
+            logger.warning("Recovered %s expired scheduled task(s)", recovered)
+
+        return recovered
 
     async def record_contact_message(
         self,

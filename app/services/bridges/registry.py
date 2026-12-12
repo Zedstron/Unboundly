@@ -1,12 +1,14 @@
 from __future__ import annotations
 
+import asyncio
+import inspect
 import os
-import asyncio, inspect
-from typing import Callable
+from collections.abc import Callable
+
 from app.core.config import settings
 from app.core.logger import get_logger
+from app.services.bridges.base import MessageHandler, SocialBridge
 from app.services.bridges.models import SocialMessage
-from app.services.bridges.base import SocialBridge, MessageHandler
 from app.services.bridges.providers.instagram import InstagramBridge
 from app.services.bridges.providers.whatsapp import WhatsAppBridge
 

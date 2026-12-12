@@ -1,6 +1,8 @@
 import asyncio
+
 from app.core.config import settings
 from app.infrastructure.ai import AIProvider
+
 
 async def main():
     provider = AIProvider(

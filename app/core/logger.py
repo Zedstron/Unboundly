@@ -1,7 +1,9 @@
 import logging
-from pathlib import Path
-from app.core.config import settings
 from logging.handlers import RotatingFileHandler
+from pathlib import Path
+
+from app.core.config import settings
+
 
 def get_logger(name: str) -> logging.Logger:
     logger = logging.getLogger(name)

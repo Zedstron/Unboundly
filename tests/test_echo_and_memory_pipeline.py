@@ -3,8 +3,8 @@ import pytest
 
 from app.domain.models import Decision
 from app.infrastructure.sqlite import clear_persona_messages, init_db
-from app.services.conversation import ConversationService
 from app.services.bridges.models import SocialMessage
+from app.services.conversation import ConversationService
 from tests.test_contacts_and_trust import FakeRedis, dummy_persona
 
 

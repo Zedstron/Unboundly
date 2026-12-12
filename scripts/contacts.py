@@ -4,15 +4,15 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+from app.infrastructure.persona import PersonaStore
 from app.infrastructure.sqlite import (
+    delete_contact,
+    get_contact,
     init_db,
     list_contacts,
-    get_contact,
     save_or_update_contact,
     update_contact_trust,
-    delete_contact,
 )
-from app.infrastructure.persona import PersonaStore
 
 
 def print_table(contacts: list[dict]):
@@ -119,7 +119,7 @@ async def main():
             if existing:
                 print(f"Current contact: Name={existing['name']}, Trust={existing['trust']:+.3f}")
             else:
-                print(f"Contact does not exist yet. Will create new entry with default trust 0.0.")
+                print("Contact does not exist yet. Will create new entry with default trust 0.0.")
 
             mode = input("Update mode: [d]elta (e.g. +0.05 or -0.1), [s]et absolute trust, or [r]elationship stage? [d]: ").strip().lower()
             if mode == "s":

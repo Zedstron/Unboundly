@@ -26,29 +26,43 @@ def parse_agent_response(content: str) -> AgentResponse:
     treated as a normal text message rather than an error. A malformed or
     unsupported type (e.g. voice/image) raises so the caller aborts instead of
     sending something unintended.
+
+    Content that *looks* like JSON (or a fenced JSON block) but does not parse
+    is rejected rather than sent verbatim, so a truncated envelope cannot leak
+    raw JSON/markdown to the user.
     """
     content = (content or "").strip()
+
+    if content.startswith("```"):
+        # Drop the opening fence line (``` or ```json) and the closing fence.
+        _, _, content = content.partition("\n")
+        content = content.rstrip()
+        if content.endswith("```"):
+            content = content[:-3].rstrip()
+
     if not content:
         raise ValueError("Persona model returned an empty response")
 
-    if content.startswith("{"):
+    if content.startswith(("{", "[")):
         try:
             payload = json.loads(content)
-        except json.JSONDecodeError:
-            payload = None
+        except json.JSONDecodeError as exc:
+            raise ValueError("Persona model returned malformed JSON") from exc
 
-        if isinstance(payload, dict):
-            try:
+        if not isinstance(payload, dict):
+            raise ValueError("Persona model returned an unsupported JSON payload")
+
+        try:
+            return AgentResponse.model_validate(payload)
+        except Exception:
+            # A malformed "commitment" must not sink an otherwise valid
+            # reply: drop it and validate the message itself. The promise
+            # is then simply not scheduled (the persona's words stand, but
+            # no follow-up is queued).
+            if "commitment" in payload:
+                payload = {k: v for k, v in payload.items() if k != "commitment"}
                 return AgentResponse.model_validate(payload)
-            except Exception:
-                # A malformed "commitment" must not sink an otherwise valid
-                # reply: drop it and validate the message itself. The promise
-                # is then simply not scheduled (the persona's words stand, but
-                # no follow-up is queued).
-                if "commitment" in payload:
-                    payload = {k: v for k, v in payload.items() if k != "commitment"}
-                    return AgentResponse.model_validate(payload)
-                raise
+            raise
 
     return AgentResponse(type="text", text=content)
 
@@ -128,8 +142,8 @@ class AIProvider:
             logger.debug("Message agent response parsed: type=%s", result.type)
 
             return result
-        except Exception as e:
-            logger.error(f"[OpenAICompatibleAI.chat] Error calling chat API: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[OpenAICompatibleAI.chat] Error calling chat API")
             raise
 
     async def decide_memories(
@@ -179,8 +193,8 @@ class AIProvider:
             )
 
             return result
-        except Exception as e:
-            logger.error(f"[OpenAICompatibleAI.decide_memories] Error calling chat API: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[OpenAICompatibleAI.decide_memories] Error calling chat API")
             raise
 
 
@@ -352,8 +366,8 @@ class AIProvider:
         if self.local_embedding_generator:
             try:
                 return self._embed_local(text)
-            except Exception as e:
-                logger.error("[OpenAICompatibleAI.embed] Error generating local embedding: %s", e, exc_info=True)
+            except Exception:
+                logger.exception("[OpenAICompatibleAI.embed] Error generating local embedding")
                 raise
 
         try:
@@ -362,6 +376,6 @@ class AIProvider:
                 input=text,
             )
             return list(response.data[0].embedding)
-        except Exception as e:
-            logger.error(f"[OpenAICompatibleAI.embed] Error calling embedding API: {e}", exc_info=True)
+        except Exception:
+            logger.exception("[OpenAICompatibleAI.embed] Error calling embedding API")
             raise

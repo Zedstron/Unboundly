@@ -1,12 +1,11 @@
 """Graph operation that runs only the memory agent over an inbound message."""
 from typing import Any
 
-from app.infrastructure.ai import AIProvider
-from app.infrastructure.memory import LongTermMemory, ShortTermMemory
-from app.infrastructure.sqlite import get_conversation, get_contact
-
 from app.agents.nodes.memory_update import decide_memories_node, save_memories_node
 from app.agents.state import PersonaGraphState
+from app.infrastructure.ai import AIProvider
+from app.infrastructure.memory import LongTermMemory, ShortTermMemory
+from app.infrastructure.sqlite import get_contact, get_conversation
 
 
 async def remember_message_node(

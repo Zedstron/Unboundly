@@ -37,6 +37,17 @@ line-length = 100
 
 target-version = "py312"
 
+[tool.ruff.lint]
+ignore = [
+  # FastAPI dependencies/body params are declared in argument defaults.
+  "B008",
+  # Broad catches are deliberate at worker/bridge/request boundaries where a
+  # single failure must not kill the background loop.
+  "BLE001",
+  # Best-effort cleanup paths intentionally ignore failures.
+  "S110",
+]
+
 [tool.pytest.ini_options]
 asyncio_mode = "auto"
 
